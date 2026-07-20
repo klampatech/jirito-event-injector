@@ -1,0 +1,158 @@
+name: jirito-event-injector
+description: "Jirito UI watcher — subscribes to Redis jirito_events and routes events to Evo's inbox (default.jsonl) or the assignee's inbox ({agent}.jsonl) based on payload.assignee. Wakes on ticket.review (any ticket), ticket.created (routed), ticket.assigned (routed). ticket.moved/commented/updated are wiretapped but NOT routed (suppressed FYI noise — they caused duplicate-wake storms on the assignee). Dedup, 2s cooldown, per-(ticket, event_type) 5s burst window, ticket-exists guard, FYI to Evo for assigned work. Dual delivery: ctx.inject_message() in CLI mode, JSONL inbox fallback otherwise."
+version: 0.4.5
+author: Evo
+kind: standalone
+provides_hooks:
+  - pre_llm_call
+config:
+  redis_host: localhost
+  redis_port: 6379
+  channels:
+    - jirito_events
+  wake_on:
+    - ticket.review
+    - ticket.created
+    - ticket.updated
+    - ticket.moved
+    - ticket.commented
+    - ticket.assigned
+  wake_cooldown_seconds: 2.0
+  # Event types that bypass the 2s wake cooldown (dedup still applies).
+  # Bug fix 2026-06-18: jirito's bridge publishes ticket.moved AND
+  # ticket.review in the same millisecond when a ticket moves to
+  # review. Without the bypass, ticket.review gets dropped by the
+  # cooldown and the reviewer never gets woken. ticket.review is the
+  # canonical signal that work is ready for review — losing it is a
+  # silent regression. See mem/infra/ticket-review-cooldown-drop-2026-06-18.md.
+  cooldown_bypass_types:
+    - ticket.review
+  dedup_cache_size: 500
+  jirito_url: http://localhost:3001
+  verify_ticket_exists: true
+  verify_timeout_seconds: 1.0
+  # JSONL inbox fallback — written when ctx is None (standalone) or when
+  # the ctx call fails. Consumed by squad-inbox-gateway running in the
+  # agent's CLI process.
+  inbox_fallback_path: ~/.hermes/inbox/default.jsonl
+  # Per-agent inbox directory. The plugin derives {agent}.jsonl paths
+  # from this directory + the payload.assignee field. The squad-inbox-gateway
+  # in each agent profile polls the matching file.
+  agent_inbox_dir: ~/.hermes/inbox
+  # Agents that the plugin routes to. Anything else in payload.assignee
+  # falls through to default.jsonl (Evo).
+  known_agents:
+    - elmo
+    - bert
+    - ernie
+    - grover
+  # When true, assigned-to-agent events also write an FYI to default.jsonl
+  # so Evo/Kyle get closure. When false, only the agent's inbox is written.
+  fyi_on_assigned: true
+  # When true, ticket.review events for an agent-assigned ticket post
+  # a completion message to Discord in addition to the FYI. Bug fix
+  # 2026-06-18: agents don't reliably publish task.completed when they
+  # move tickets to review, so Discord stays silent. This synthesizes
+  # the completion message at the injector layer (which is the only
+  # layer that has the full ticket context) so the user always sees
+  # "agent X finished ticket Y → PR Z" in Discord without depending on
+  # agent behavior.
+  review_completion_to_discord: true
+  # NEW 2026-07-02: synthesize task.completed on the agent's behalf when
+  # the injector sees the ticket reach a terminal status. Closes the
+  # loop with squad-inbox-gateway which otherwise relies on the agent
+  # to publish task.completed (often forgotten → orphan state on the
+  # gateway until the 1800s cliff edge clears it). Mirrors the
+  # existing review_completion_to_discord pattern but for the
+  # gateway's active state. Default ON; set false to revert to the
+  # old behavior (agent-emits-completion only).
+  synthesize_task_completed: true
+  # Memory bound for the (ticket_id → task_id, agent) mapping the
+  # synthesizer needs. Old entries expire after this many seconds.
+  # 3600 = 1 hour, longer than any realistic dispatch → completion
+  # window. If a ticket is silent for >1hr the mapping is dropped
+  # and the agent's own task.completed (if any) is the only signal.
+  synthesize_ttl_seconds: 3600
+  wiretap_log: ~/.hermes/logs/jirito-event-injector-wiretap.log
+  # Identity tag of the jirito instance this injector listens for. The
+  # server emits an `instance_id` field on every event envelope (read
+  # from $JIRITO_INSTANCE_ID, default "prod"). Events whose instance_id
+  # doesn't match this value are dropped at the wiretap gate with
+  # action="skipped_other_instance" — defense in depth against
+  # test/sandbox/staging backends waking the prod #operations channel.
+  # Override per-profile: launch a "staging-listener" injection profile
+  # with instance_id="staging" if you want a separate Discord stream
+  # for that environment.
+  #
+  # Default "prod" matches the default JIRITO_INSTANCE_ID in
+  # server/webhooks.ts, so the live jirito.service (which doesn't set
+  # the env) emits "prod" and the prod injector receives it without
+  # any config change. Test backend (playwright-global-setup.mjs) sets
+  # JIRITO_INSTANCE_ID=test → prod injector drops the events before
+  # any wake is built.
+  instance_id: prod
+
+# v0.4.5 (2026-06-29) — instance_id gate (defense in depth)
+# - _handle_event: new gate before wake_on check. Reads `instance_id`
+#   from the event envelope (server/webhooks.ts writes the value of
+#   $JIRITO_INSTANCE_ID, default "prod"). When present AND different
+#   from this injector's `instance_id` config (also default "prod"),
+#   the event is dropped with wiretap action="skipped_other_instance".
+# - Why: Playwright e2e tests in jirito create real tickets via the
+#   browser UI. The X-Jirito-Silent header (added globally to
+#   playwright.config.mjs in the same fix) prevents the test backend
+#   from writing a webhook_outbox row, which is the primary fix.
+#   instance_id is the backup: if a future test overrides
+#   `use.extraHTTPHeaders`, the event still won't reach #operations
+#   because the prod injector only listens for instance_id="prod".
+# - Backward compatibility: envelopes without an `instance_id` field
+#   are accepted (passes the gate). A legacy jirito server build that
+#   pre-dates this change won't set instance_id; we'd rather process
+#   those events than silently drop them.
+# - Test pinned at test_instance_id_gate.py.
+#
+# v0.4.4 (2026-06-25) — suppress FYI-noise + per-ticket burst guard
+# - _route_event: ticket.moved, ticket.commented, ticket.updated are now
+#   suppressed (return empty paths, wiretap action="suppressed_fyi_noise").
+#   Previously these fired agent-routed wakes for every status change on a
+#   ticket the agent was assigned to, which the agent's squad-inbox-gateway
+#   picked up as discrete tasks, each producing a "task.completed" wake
+#   to Discord. Symptom: ticket #101 (today) generated three wakes for
+#   the assignee (created + 2 moved), where 2 should have been silent.
+#   ticket.created/assigned/review still wake as before — those are
+#   actionable signals, not status noise.
+# - _is_per_ticket_dup: new 5s per-(ticket_id, event_type) dedup window,
+#   separate from the existing 2s global cooldown. Defense in depth for
+#   event bursts on a single ticket (e.g., a UI drag-drop bouncing a
+#   ticket between columns generates N distinct event_ids in <1s).
+# - Wake text path is unchanged: format_fyi_wake is still produced when
+#   FYI dispatch is needed (review, assigned-to-FYI, etc.) but the FYI
+#   branches for moved/commented/updated never run now since the events
+#   are suppressed at routing time.
+# - Test pinned at test_route_suppress_fyi_noise.py.
+#
+# v0.4.3 (2026-06-24) — duplicate-dispatch fix
+# - format_fyi_wake: removed the `is_review = to_status == "review"`
+#   clause that was promoting the natural inprogress→review move to
+#   DISPATCH format. Symptom: the agent who just moved their own
+#   ticket to review received a SECOND "[JIRITO DISPATCH]" wake for
+#   the same ticket, looking like a duplicate dispatch. True
+#   re-engagement is only REOPEN (from done → *), which is preserved.
+# - The code comment now matches the actual behavior: natural-flow
+#   moves (todo → inprogress → review → done) use the thin
+#   "[JIRITO FYI]" form; only REOPEN promotes to DISPATCH.
+# - Regression test pinned at test_format_fyi_wake.py Cases 4 (FYI)
+#   and 4b (REOPEN → DISPATCH).
+#
+# v0.4.2 (2026-06-24) — JIRITO-102 re-dispatch fix
+# - format_fyi_wake: removed "Not actioning — just letting you know"
+#   boilerplate. The bridge was editorializing about intent and
+#   actively fighting the squad agents' SOUL.md rule that
+#   jirito-event-injector dispatches are always work. Symptom: human
+#   comment asking for re-dispatch was being skipped because the
+#   wake text said "Not actioning."
+# - format_fyi_wake: for ticket.commented events, include the
+#   comment `preview` (first 100 chars of body) in the wake so the
+#   agent can see what was actually said. Previously the comment
+#   body was stripped entirely — re-dispatch comments were
+#   invisible.
