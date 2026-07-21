@@ -402,6 +402,35 @@ class JiritoEventInjector:
             },
         }
 
+    def _build_loop_review_envelope(
+        self, payload: dict, event_id: str, data: dict
+    ) -> dict:
+        """Build the canonical task envelope for the Evo review loop.
+
+        ``loop/review`` is the routing signal for review wakes. Keep the
+        envelope's task shape aligned with the agent-dispatch envelope so
+        downstream consumers can inspect the same payload fields without
+        having to understand the old ``fyi_review`` event shape.
+        """
+        return {
+            "type": "task",
+            "id": str(uuid.uuid4()),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "from": "jirito-event-injector",
+            "to": "evo",
+            "channel": "loop/review",
+            "payload": {
+                "task_id": event_id,
+                "ticket_id": payload.get("id"),
+                "assignee": payload.get("assignee"),
+                "dispatch_kind": "DISPATCH",
+                "instructions": format_review_wake(payload),
+                "priority": "normal",
+                "reply_to": "squad/events",
+                "source_event": data.get("event_type"),
+            },
+        }
+
     def _build_event_envelope(
         self, agent: str, payload: dict, event_id: str, dispatch_kind: str, data: dict
     ) -> dict:
@@ -467,25 +496,23 @@ class JiritoEventInjector:
         "Does NOT write JSONL" is now literal, not aspirational.
 
         FYI / triage routes go to `squad/events` (squad-relay already
-        subscribes it and wakes Evo on Discord). Per plan §2.1(b), we
-        do NOT add a separate `squad/agent/evo` channel in this plan —
-        the existing squad/events pipeline handles the Evo wake.
+        subscribes it and wakes Evo on Discord). Review routes use the
+        dedicated `loop/review` channel so the relay and loop consumers
+        can distinguish a review request from ordinary FYI traffic.
         """
         assignee = payload.get("assignee", "")
         routes: list[dict] = []
 
         if event_type == "ticket.review":
-            # Per plan §2.3(b): ticket.review is deferred from the
-            # loop/review plumbing. Use squad/events (FYI shape) so
-            # squad-relay wakes Evo via its existing Discord path.
-            envelope = self._build_event_envelope(
-                "evo", payload, event_id, "FYI_REVIEW", data
-            )
+            # §2.3: review requests use the dedicated Evo wake channel.
+            # The task envelope is intentionally not marked as an FYI;
+            # loop/review's subscribers own the wake side effect.
+            envelope = self._build_loop_review_envelope(payload, event_id, data)
             routes.append({
-                "channel": "squad/events",
-                "event_type": "loop_review",
+                "channel": "loop/review",
+                "event_type": "loop.review",
                 "envelope": envelope,
-                "fyi": True,
+                "fyi": False,
                 "wake_text": envelope["payload"]["instructions"],
             })
             self._wiretap(data, action="routed_review")
