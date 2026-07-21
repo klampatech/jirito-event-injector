@@ -1,6 +1,6 @@
 name: jirito-event-injector
 description: "Jirito UI watcher — subscribes to Redis jirito_events and routes events to Evo's inbox (default.jsonl) or the assignee's inbox ({agent}.jsonl) based on payload.assignee. Wakes on ticket.review (any ticket), ticket.created (routed), ticket.assigned (routed). ticket.moved/commented/updated are wiretapped but NOT routed (suppressed FYI noise — they caused duplicate-wake storms on the assignee). Dedup, 2s cooldown, per-(ticket, event_type) 5s burst window, ticket-exists guard, FYI to Evo for assigned work. Dual delivery: ctx.inject_message() in CLI mode, JSONL inbox fallback otherwise."
-version: 0.4.5
+version: 0.4.6
 author: Evo
 kind: standalone
 provides_hooks:
@@ -12,6 +12,7 @@ config:
     - jirito_events
   wake_on:
     - ticket.review
+    - loop.review
     - ticket.created
     - ticket.updated
     - ticket.moved
@@ -92,6 +93,11 @@ config:
   # any wake is built.
   instance_id: prod
 
+# v0.4.6 (2026-07-20) — ticket.review -> loop/review task envelope
+# - ticket.review now publishes a canonical task envelope to loop/review
+#   instead of the legacy squad/events fyi_review event.
+# - squad-relay consumes loop/review as the dedicated Evo review wake.
+#
 # v0.4.5 (2026-06-29) — instance_id gate (defense in depth)
 # - _handle_event: new gate before wake_on check. Reads `instance_id`
 #   from the event envelope (server/webhooks.ts writes the value of

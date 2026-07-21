@@ -176,16 +176,18 @@ agent_route = next(r for r in routes if r["channel"] == "squad/agent/elmo")
 assert agent_route["envelope"]["payload"]["dispatch_kind"] == "REASSIGNED", "reassigned route dispatch_kind == 'REASSIGNED'"
 print("  PASS: ticket.assigned + assignee=agent → squad/agent/elmo (REASSIGNED) + squad/events (FYI)")
 
-# Case 9: ticket.review → still routes to squad/events (Evo reviews, per §2.3 deferred loop/review)
+# Case 9: ticket.review → dedicated loop/review task wake for Evo
 p = make_plugin()
-data = make_data("ticket.review", {"id": "101", "assignee": "elmo"}, "e9")
-routes = p._route_event("ticket.review", {"id": "101", "assignee": "elmo"}, "e9", data)
+data = make_data("ticket.review", {"id": "101", "assignee": "elmo", "title": "x"}, "e9")
+routes = p._route_event("ticket.review", {"id": "101", "assignee": "elmo", "title": "x"}, "e9", data)
 channels = [r["channel"] for r in routes]
-assert "squad/events" in channels, f"ticket.review should publish to squad/events, got {channels}"
-assert "squad/agent/elmo" not in channels, f"ticket.review should NOT publish to squad/agent/elmo, got {channels}"
-review_route = next(r for r in routes if r["channel"] == "squad/events")
-assert review_route["envelope"]["event"] == "fyi_review", "ticket.review route has event=fyi_review"
-print("  PASS: ticket.review → squad/events only (fyi_review envelope, loop/review deferred per §2.3)")
+assert "loop/review" in channels, f"ticket.review should publish to loop/review, got {channels}"
+assert "squad/events" not in channels, f"ticket.review should NOT publish to squad/events, got {channels}"
+review_route = next(r for r in routes if r["channel"] == "loop/review")
+assert review_route["envelope"]["type"] == "task", "ticket.review route has type=task"
+assert review_route["envelope"]["to"] == "evo", "ticket.review route is addressed to Evo"
+assert review_route["envelope"]["payload"]["dispatch_kind"] == "DISPATCH", "ticket.review route has dispatch_kind=DISPATCH"
+print("  PASS: ticket.review → loop/review task envelope for Evo")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
